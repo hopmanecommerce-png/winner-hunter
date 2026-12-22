@@ -450,7 +450,8 @@ only writes its own two.
 
 **D1 budget.** The board reads all summaries in one query of a few rows (one per 400 KB, not one per product) together
 with its tables, so at most once per 15 minutes; the panel reads only the decisions. The job reads the board's tables
-once and about 45 daily rows, and writes fewer than 10 rows a day.
+once, one after another, and about 45 daily rows, three days a query (D1 refuses an answer over 50 MB), and writes fewer
+than 10 rows a day.
 
 **Ask D1** (the view `momentum_history` has one row per product and day; the keys are the launch cards' keys):
 

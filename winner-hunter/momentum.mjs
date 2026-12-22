@@ -24,7 +24,7 @@ import { itemsOf, historyOf, rivalsOf, summaryOf, trendsQuery, trendsUrl, trends
   DAY, HISTORY_DAYS, KEEP_DAYS, EU_KEY } from './lib/momentum.mjs';
 import { scoreOf, crowdOf } from './worker/src/momentum.mjs';
 
-// ---- What it reads. Big tables a slice at a time (rowid), as world.mjs does: one big answer can fail.
+// ---- What it reads. Big tables a slice at a time (rowid), as world.mjs does, and the history a few days at a time: one big answer can fail.
 export const WORLD_SQL = 'SELECT rowid AS rid, product_key, ad_id, active, product_title, price, image_url, store_url, product_url, advertiser, markets, ads, new14, shop_ads, eu_rpd, first_seen, last_seen FROM world_products';
 // pass: on the EU board when last seen (the rules) and seen in the last 45 days, as the store signals pick them (bestsellers.mjs).
 export const EU_SQL = `SELECT rowid AS rid, ad_id, ${EU_KEY} AS gk, product_title, price, active_ads, ad_age_days, reach_eu, scaled_count, store_url, product_url, image_url, first_seen, last_seen,
@@ -50,6 +50,8 @@ ON CONFLICT(key) DO UPDATE SET body = excluded.body, updated_at = excluded.updat
 export const STALE_SQL = `DELETE FROM momentum WHERE ((key >= 'board:' AND key < 'board;') OR (key >= 'tiktok:' AND key < 'tiktok;'))
   AND key NOT IN (SELECT value FROM json_each(?1))`;
 
+const HISTORY_STEP = 3; // days of history per query
+const RETRY_MS = 15000; // D1 counts "overloaded" over 10 seconds: the second try comes after that
 const PHOTO_RETRY_DAYS = 7; // a photo that could not be read is tried again after this long
 const PHOTO_MAX = 1500; // photos fingerprinted per run: the rest the next run
 const BATCH = 40; // photos per trip to the browser
@@ -77,6 +79,18 @@ async function allRows(db, sql, args = [], size = 5000) {
     if (part.length < size) return out;
     last = part[part.length - 1].rid;
   }
+}
+
+/**
+ * The daily rows of the last HISTORY_DAYS days, oldest first, HISTORY_STEP days a query: D1 refuses an answer over 50 MB
+ * (since 4 Nov 2026), and 45 days in one answer passed that on 23 Nov (a day was up to 3 MB).
+ */
+async function historyRows(db, now) {
+  const out = [];
+  for (let ago = HISTORY_DAYS; ago > 0; ago -= HISTORY_STEP) {
+    out.push(...await db.query(HISTORY_SQL, [dayOf(now - ago * DAY), dayOf(now - Math.max(ago - HISTORY_STEP, 0) * DAY)]));
+  }
+  return out;
 }
 
 /**
@@ -150,11 +164,16 @@ export async function run({ db, now = Date.now, log = console.log, doFetch = glo
   const day = dayOf(t0);
   const iso = new Date(t0).toISOString();
 
-  // ---- 1. the board's tables
-  const [world, eu, tiktok, best, surv, decidedRows, launches, histRows, cacheRows] = await Promise.all([
-    allRows(db, WORLD_SQL), allRows(db, EU_SQL, [new Date(t0 - 45 * DAY).toISOString()]), allRows(db, TIKTOK_SQL), allRows(db, BEST_SQL),
-    db.query(SURVIVAL_SQL), db.query(DECIDED_SQL), db.query(LAUNCH_SQL), db.query(HISTORY_SQL, [dayOf(t0 - HISTORY_DAYS * DAY), day]), db.query(CACHE_SQL),
-  ]);
+  // ---- 1. the board's tables, one after another: all at once D1 answers "overloaded"
+  const world = await allRows(db, WORLD_SQL);
+  const eu = await allRows(db, EU_SQL, [new Date(t0 - 45 * DAY).toISOString()]);
+  const tiktok = await allRows(db, TIKTOK_SQL);
+  const best = await allRows(db, BEST_SQL);
+  const surv = await db.query(SURVIVAL_SQL);
+  const decidedRows = await db.query(DECIDED_SQL);
+  const launches = await db.query(LAUNCH_SQL);
+  const histRows = await historyRows(db, t0);
+  const cacheRows = await db.query(CACHE_SQL);
   const cache = Object.fromEntries(cacheRows.map((r) => [r.key, jsonOf(r.body, {})]));
   const bestBy = new Map(best.map((b) => [b.product_key, b]));
   const survival = new Map(surv.map((s) => [s.product_key, s]));
@@ -297,7 +316,7 @@ async function main() {
   const chrome = await chromeHasher();
   if (!chrome) console.log('::notice::No browser for photo fingerprints: rivals are found by their words and supplier photos only');
   try {
-    const t = await run({ db: d1Client(s), serpKey: String(env.SERPAPI_KEY || '').trim(), trendsMax: intEnv(env.TRENDS_MAX, 3, 0, 100), trendsDays: intEnv(env.TRENDS_DAYS, 14, 1, 90),
+    const t = await run({ db: d1Client(s, { retryMs: RETRY_MS }), serpKey: String(env.SERPAPI_KEY || '').trim(), trendsMax: intEnv(env.TRENDS_MAX, 3, 0, 100), trendsDays: intEnv(env.TRENDS_DAYS, 14, 1, 90),
       hasher: chrome && chrome.hash, deadline: Date.now() + minutes * 60000 });
     if (env.GITHUB_STEP_SUMMARY) {
       const l = t.labels;
