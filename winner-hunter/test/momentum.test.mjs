@@ -292,10 +292,38 @@ test('the job writes little: one row a day (a second run that day replaces it), 
   assert.ok(writes.length <= 6, `${writes.length} write queries for ${Object.keys(today).length} products`);
   assert.ok(writes.every((c) => /momentum/.test(c.body.sql)), 'it only writes its own tables');
   const history = rest.calls.filter((c) => /FROM momentum_daily/.test(c.body.sql) && /^\s*SELECT/i.test(c.body.sql));
-  assert.strictEqual(history.length, 1, 'the history in one query: a row a day, not a row per product');
+  assert.strictEqual(history.length, 15, 'the 45 days of history three days a query: a row a day, not a row per product');
   // The history view gives a product's days for questions.
   const rows = env.db.prepare('SELECT day, ads, rivals FROM momentum_history WHERE product_key = ? ORDER BY day').all(RISER).map((x) => [x.day, x.ads, x.rivals]);
   assert.deepStrictEqual(rows, [[d(8), 3, 3], [d(5), 6, 3], [d(2), 9, 3], [d(0), 30, 3]]);
+});
+
+test('45 days of history are read though D1 refuses an answer that big, every day once, and one read at a time', async () => {
+  const env = await momentumEnv();
+  const put = env.db.prepare('INSERT INTO momentum_daily (day, part, body) VALUES (?, 0, ?) ON CONFLICT(day, part) DO NOTHING');
+  const body = JSON.stringify(Object.fromEntries(Array.from({ length: 400 }, (_, i) => [`world|store-${i}.test/products/item`, { a: 3, s: 80, n: 1 }])));
+  for (let n = 45; n > 0; n--) put.run(d(n), body);
+  const rest = d1Rest(env.db);
+  const limit = 10 * body.length; // stands for D1's 50 MB: ten days fit in one answer, 45 do not
+  let open = 0;
+  let most = 0;
+  const doFetch = async (url, init) => {
+    most = Math.max(most, ++open);
+    try {
+      const text = await (await rest.doFetch(url, init)).text();
+      await new Promise((r) => setTimeout(r, 1));
+      if (text.length > limit) return json({ success: false, errors: [{ code: 7500, message: 'D1 query result exceeded the maximum response size limit of 50 MB' }] }, 400);
+      return new Response(text);
+    } finally {
+      open--;
+    }
+  };
+  const record = await run({ db: d1Client({ accountId: 'a', databaseId: 'b', token: 't' }, { doFetch, retryMs: 0 }), now: () => NOW, log: () => {} });
+  assert.strictEqual(record.days, 46, '45 days of history and today');
+  assert.strictEqual(most, 1, 'one read at a time: many big ones at once and D1 answers "overloaded"');
+  const asked = rest.calls.filter((c) => /^SELECT day, part, body FROM momentum_daily/.test(c.body.sql)).map((c) => c.body.params);
+  assert.deepStrictEqual([asked[0][0], asked.at(-1)[1]], [d(45), d(0)], 'from 45 days ago up to today');
+  assert.ok(asked.every(([from, to], i) => from < to && (i === 0 || from === asked[i - 1][1])), 'no day twice, no day left out: ' + JSON.stringify(asked));
 });
 
 test('photo fingerprints: made in the browser once per photo, kept, an unreadable photo tried again after a week; a look-alike is a rival', async () => {
